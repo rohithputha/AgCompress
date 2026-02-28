@@ -1,0 +1,1039 @@
+# AgLens Memory Compression Architecture Plan
+
+## 1. Purpose and Scope
+
+This document defines how to integrate an async memory compression subsystem into AgLens so long design conversations stay within model context limits without adding user-visible latency.
+
+### 1.1 Goals
+
+- Keep compression off the critical request path.
+- Preserve response quality by retaining recent and query-relevant context.
+- Persist compressed memory artifacts locally (consistent with AgLens BYOK and local-first model).
+- Integrate with current AgLens stack: React + TypeScript + Zustand + Anthropic streaming.
+- Deliver an embeddable Python memory module that can be called from JavaScript in the browser and from non-browser runtimes (Node/Electron/CLI/server) without feature loss.
+
+### 1.2 Non-goals (v1)
+
+- No mandatory semantic embedding scoring.
+- No server-side persistence of user data.
+- No rewrite of existing extraction/canvas logic.
+- No change to Crystallize flow in first rollout.
+
+---
+
+## 2. Current AgLens Baseline (As-Is)
+
+AgLens currently:
+
+- Persists full `spaces[]` in Zustand localStorage (`archlens-store-v5`).
+- Sends conversation to Anthropic through `streamConversation()` in `src/services/anthropic.ts`.
+- Truncates request messages to last 10 turns and strips `<design_extract>` from assistant turns.
+- Tracks context usage only with simple token estimate in `src/lib/tokens.ts`.
+- Updates structured canvas via `applyExtract` after assistant response.
+
+### 2.1 Baseline Request Path
+
+```mermaid
+flowchart LR
+    U["User types message"] --> CP["ConversationPanel.handleSend()"]
+    CP --> HC["useConversation.send()"]
+    HC --> ST["useAppStore.addMessage(user + assistant placeholder)"]
+    HC --> API["streamConversation()"]
+    API --> AN["Anthropic Messages API"]
+    AN --> API
+    API --> HC2["updateMessageContent + applyExtract + recordUsage"]
+    HC2 --> UI["UI rerender"]
+```
+
+### 2.2 Baseline Constraints to Respect
+
+- Existing extraction tags and parser behavior must remain intact.
+- Existing UX actions (`Retry`, `Regenerate`, drag/drop traceability) cannot regress.
+- Existing persisted spaces must migrate safely from `v5`.
+
+---
+
+## 3. Target Architecture (To-Be)
+
+The new subsystem introduces a `MemoryProxy` + `MemoryRuntimeAdapter` layer between `useConversation` and `streamConversation`.
+
+Compression remains asynchronous and never blocks the send path.
+
+### 3.1 High-Level Component Model
+
+```mermaid
+flowchart TB
+    subgraph FE["AgLens Frontend (Browser)"]
+      CP["ConversationPanel / useConversation"]
+      MP["MemoryProxy (main thread)"]
+      RA["MemoryRuntimeAdapter (JS bridge)"]
+      CA["TS ContextAssembler (fallback)"]
+      RE["TS RelevanceEngine (fallback)"]
+      ORCH["CompressionOrchestrator"]
+      ST["Zustand Store (DesignSpace + MemoryState)"]
+      WW["Compression Worker (Web Worker + Pyodide)"]
+    end
+
+    subgraph PY["Embeddable Memory Core"]
+      PYCORE["agmemory_core (Python package)"]
+      PYAPI["Framework Adapters (JS/Python API)"]
+    end
+
+    subgraph LLM["LLM Endpoints"]
+      AN["Anthropic API (/api/anthropic or direct)"]
+      OL["Ollama API (optional, localhost:11434)"]
+    end
+
+    CP --> MP
+    MP --> RA
+    RA --> PYAPI
+    PYAPI --> PYCORE
+    RA --> CA
+    RA --> RE
+    MP --> ST
+    MP --> AN
+    MP --> ORCH
+    ORCH --> WW
+    WW --> PYCORE
+    WW --> OL
+    WW --> AN
+    WW --> ST
+```
+
+### 3.2 Core Principle Enforcement
+
+- `getContext()` runs sync and fast (`<10ms` target).
+- Compression is queued only after assistant response completes.
+- Worker computes on state snapshot and merges atomically by revision check.
+- Python runtime usage is adapter-driven, and automatically falls back to the existing TypeScript path if unavailable.
+
+### 3.3 Runtime Targets (Same Feature Set)
+
+| Target | Runtime strategy | Bridge |
+|---|---|---|
+| Browser | Pyodide inside Web Worker | JS `postMessage` bridge |
+| Node/Electron | Embedded CPython process | JSON-RPC/stdin-stdout bridge |
+| Mobile (React Native/Capacitor) | Host-managed Python worker or native sidecar | JS-native bridge |
+| Edge/WASI-capable runtimes | WASM Python when supported, otherwise TS fallback | JS module boundary |
+| Python-native (CLI/server) | Direct `agmemory_core` import | Python API |
+| Safety fallback | Existing TypeScript modules | In-process JS call |
+
+---
+
+## 4. Integration Strategy for AgLens
+
+## 4.1 Where It Integrates
+
+### A. `src/hooks/useConversation.ts`
+
+- Replace direct request context creation with `memoryProxy.getContext(...)`.
+- After successful assistant response, call:
+  - `memoryProxy.addTurn(user)`
+  - `memoryProxy.addTurn(assistant)`
+  - `memoryProxy.maybeCompressAsync(...)`
+
+### B. `src/services/anthropic.ts`
+
+- Accept assembled message set from `MemoryProxy`.
+- Keep `buildConversationPrompt(canvas)` logic, but include memory envelope section generated by `MemoryProxy` if present.
+- Preserve streaming parser and extraction tail stripping behavior.
+
+### C. `src/store/useAppStore.ts`
+
+- Extend `DesignSpace` with `memory_state`.
+- Add store actions for memory state patching.
+- Bump persist key/version (`archlens-store-v6`) and migrate legacy spaces.
+
+### D. New modules under `src/memory/`
+
+- `types.ts`, `memoryProxy.ts`, `contextAssembler.ts`, `relevance.ts`, `budget.ts`, `workerClient.ts`.
+- Worker entry file: `compression.worker.ts`.
+- Optional provider clients: `providers/ollama.ts`, `providers/anthropic.ts`.
+- Runtime bridge files:
+  - `runtimeAdapter.ts` (selects python vs TS fallback)
+  - `pyBridge.ts` (typed RPC for Python module)
+  - `pyodideRuntime.ts` (browser worker bootstrap and lifecycle)
+
+### E. New embeddable module under `python/agmemory_core/`
+
+- `__init__.py`
+  - Public API for frameworks and host runtimes.
+- `types.py`
+  - Dataclass/pydantic-compatible contracts matching TS schema.
+- `relevance.py`
+  - Same scoring math as TS (`recency + overlap`).
+- `context_assembler.py`
+  - Deterministic context assembly implementation.
+- `budget.py`
+  - Compression trigger mode policy.
+- `compressor.py`
+  - Provider-agnostic compression contract + orchestration helpers.
+- `adapters/js_bridge.py`
+  - Message-based bridge contract for JS runtimes.
+
+---
+
+## 5. Detailed Runtime Flows
+
+## 5.1 Send-Time Flow (Critical Path)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as User
+    participant C as useConversation.send
+    participant M as MemoryProxy
+    participant R as MemoryRuntimeAdapter
+    participant P as PythonCore/TSFallback
+    participant S as Zustand Store
+    participant X as streamConversation
+    participant T as Anthropic
+
+    U->>C: send(draft)
+    C->>S: add user + assistant placeholder
+    C->>M: getContext(spaceId, currentQuery, canvas)
+    M->>R: assemble(memory_state, conversation, query)
+    R->>P: assembleContext(...)
+    P-->>R: assembled messages + diagnostics
+    R-->>M: assembled payload
+    M-->>C: context payload (<10ms target)
+    C->>X: streamConversation(payload)
+    X->>T: POST /v1/messages
+    T-->>X: stream tokens
+    X-->>C: onTextDelta + final text/extract/usage
+    C->>S: updateMessageContent + applyExtract + recordUsage
+    C->>M: addTurn(user, assistant) + maybeCompressAsync()
+```
+
+## 5.2 Background Compression Flow (Non-Critical Path)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant M as MemoryProxy
+    participant B as BudgetPolicy
+    participant O as CompressionOrchestrator
+    participant W as CompressionWorker
+    participant R as RuntimeAdapter
+    participant PY as agmemory_core
+    participant P as CompressionProvider
+    participant S as Zustand Store
+
+    M->>B: evaluate(token_ratio, worker_state)
+    B-->>M: none | light | aggressive
+    alt mode = none
+      M-->>M: return immediately
+    else mode = light/aggressive
+      M->>S: read snapshot + revision
+      M->>O: enqueue(job(snapshot, revision, mode, query))
+      O->>W: postMessage(job)
+      W->>R: compress(job)
+      R->>PY: score + summarize
+      PY-->>R: normalized patch
+      R-->>W: transformed memory patch
+      W->>P: single-pass compress call
+      P-->>W: JSON {relevance, facts, summary}
+      W-->>O: transformed memory patch
+      O->>S: compare revision and merge atomically
+      alt revision mismatch
+        O-->>O: drop or rebase job (policy-driven)
+      end
+    end
+```
+
+---
+
+## 6. Memory Data Model (AgLens-Specific)
+
+AgLens currently stores full `conversation[]` and canvas state. Memory compression adds derivative artifacts, not replacements, so rollback and debugging are safe.
+
+## 6.1 Type Additions
+
+```ts
+export interface MemoryFact {
+  id: string;
+  text: string;
+  source_turn_ids: string[];
+  confidence?: number;
+  created_at: string;
+}
+
+export interface MemorySummary {
+  id: string;
+  text: string;
+  source_turn_range: { from: number; to: number };
+  created_at: string;
+}
+
+export interface TurnScore {
+  turn_id: string;
+  recency_score: number;
+  overlap_score: number;
+  final_score: number;
+  query_hash: string;
+  computed_at: string;
+}
+
+export interface CompressionMeta {
+  revision: number;
+  last_mode?: "light" | "aggressive";
+  last_run_at?: string;
+  last_duration_ms?: number;
+  failures: number;
+  in_flight: boolean;
+}
+
+export interface MemoryState {
+  facts: MemoryFact[];
+  summaries: MemorySummary[];
+  turn_scores: TurnScore[];
+  recent_window: number; // default 6
+  relevance_threshold: number; // default 0.45
+  compressed_turn_ids: string[];
+  meta: CompressionMeta;
+}
+```
+
+## 6.2 Data Model Diagram
+
+```mermaid
+classDiagram
+    class DesignSpace {
+      +string id
+      +Message[] conversation
+      +DesignCanvas design_canvas
+      +MemoryState memory_state
+      +UsageRecord[] usage_history
+    }
+
+    class Message {
+      +string id
+      +role
+      +string content
+      +string timestamp
+      +ElementRef[] extracted_elements
+    }
+
+    class MemoryState {
+      +MemoryFact[] facts
+      +MemorySummary[] summaries
+      +TurnScore[] turn_scores
+      +string[] compressed_turn_ids
+      +CompressionMeta meta
+      +number recent_window
+      +number relevance_threshold
+    }
+
+    class MemoryFact {
+      +string id
+      +string text
+      +string[] source_turn_ids
+      +string created_at
+    }
+
+    class MemorySummary {
+      +string id
+      +string text
+      +range source_turn_range
+      +string created_at
+    }
+
+    DesignSpace "1" --> "*" Message
+    DesignSpace "1" --> "1" MemoryState
+    MemoryState "1" --> "*" MemoryFact
+    MemoryState "1" --> "*" MemorySummary
+```
+
+---
+
+## 7. Context Assembly Design
+
+Context is assembled deterministically in this order:
+
+1. System prompt (existing ArchLens instruction set).
+2. Memory Bank facts (`facts[]`, deduplicated).
+3. Memory summaries (`summaries[]` merged text).
+4. Relevant older turns above threshold.
+5. Recent window (`last 6`) always verbatim.
+
+The ordering and scoring contract is implemented in `agmemory_core` as the primary engine, with TypeScript fallback kept behaviorally equivalent by parity tests.
+
+## 7.1 Assembly Algorithm
+
+```mermaid
+flowchart TD
+    A["Load space: conversation + memory_state"] --> B["Split turns: old / middle / recent(6)"]
+    B --> C["Score middle turns with recency+keyword overlap"]
+    C --> D["Keep middle turns if score >= threshold"]
+    C --> E["Replace low-score turns with fact refs if available"]
+    D --> F["Compose memory envelope"]
+    E --> F
+    F --> G["Build final messages payload"]
+    G --> H["Token estimate + cap enforcement"]
+    H --> I["Return payload + diagnostics"]
+```
+
+## 7.2 Memory Envelope Format (in `system` prompt appendix)
+
+```text
+## MEMORY BANK (Compressed)
+- Fact: ...
+- Fact: ...
+
+## HISTORY SUMMARY
+...
+
+## RELEVANT PRIOR TURNS
+User: ...
+Assistant: ...
+```
+
+This avoids forcing synthetic role alternation in `messages[]` and keeps Anthropic compatibility predictable.
+
+---
+
+## 8. Relevance Scoring (No Embeddings in v1)
+
+For each candidate middle turn:
+
+- `recency_score = 1 / (1 + age_in_turns * 0.1)`
+- `overlap_score = shared_keywords / max(total_query_keywords, 1)`
+- `final_score = 0.6 * recency_score + 0.4 * overlap_score`
+
+### 8.1 Heuristic Pipeline
+
+```mermaid
+flowchart LR
+    Q["Current query"] --> N1["Normalize + tokenize + stopword removal"]
+    T["Turn text"] --> N2["Normalize + tokenize + stopword removal"]
+    N1 --> O["Keyword overlap"]
+    N2 --> O
+    A["Turn age"] --> R["Recency decay"]
+    O --> F["Weighted final score"]
+    R --> F
+```
+
+### 8.2 Why This Fits AgLens
+
+- Current app already uses lightweight token heuristics and local processing.
+- No new network dependency on send path.
+- No privacy change (scoring remains local).
+- Same scoring constants are shared by Python and TypeScript implementations.
+
+---
+
+## 9. Compression Worker Design
+
+## 9.1 Single-Pass Compression Prompt Contract
+
+Worker prompt includes:
+
+- Current query.
+- Indexed old turns (`[0] user:...`, `[1] assistant:...`).
+- Strict JSON schema requirement.
+
+Expected output:
+
+```json
+{
+  "relevance": { "0": 0.72, "1": 0.13 },
+  "facts": ["..."],
+  "summary": "..."
+}
+```
+
+## 9.2 Worker State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Queued: job_enqueued
+    Queued --> Running: worker_start
+    Running --> Merging: valid_result
+    Running --> Failed: timeout/parse/provider_error
+    Merging --> Idle: merge_success
+    Failed --> Idle: record_failure
+```
+
+## 9.3 Concurrency and Atomicity (Browser-Safe)
+
+Since AgLens runs in browser JavaScript:
+
+- Use `revision` integers instead of locks.
+- Snapshot is read at enqueue time with `base_revision`.
+- Merge applies only if `current_revision === base_revision`.
+- On mismatch: drop result or run rebase policy.
+
+This achieves lock-free atomic behavior in frontend architecture.
+
+## 9.4 Runtime-Specific Execution
+
+- Browser path:
+  - Load `agmemory_core` through Pyodide in a dedicated Worker.
+  - Keep all Python execution off the main thread.
+- Native path (Node/Electron/desktop host):
+  - Run `agmemory_core` in a managed CPython sidecar.
+  - Use a typed JSON bridge so host framework remains language-agnostic.
+- Fallback path:
+  - If Python runtime bootstrap fails or times out, use existing TypeScript implementation for both assembly and compression decisions.
+
+---
+
+## 10. Token Budget and Trigger Policy
+
+### 10.1 Trigger Tiers
+
+- `<60%` context ratio: no compression.
+- `60–79%`: light compression (oldest `N` turns only).
+- `>=80%`: aggressive compression (wider old-range pass).
+
+### 10.2 Trigger Decision Diagram
+
+```mermaid
+flowchart TD
+    A["After assistant response"] --> B["Estimate current token ratio"]
+    B --> C{"< 60% ?"}
+    C -->|Yes| N["No-op"]
+    C -->|No| D{"< 80% ?"}
+    D -->|Yes| E{"Worker idle?"}
+    E -->|Yes| L["Queue LIGHT job"]
+    E -->|No| N
+    D -->|No| G{"Worker idle?"}
+    G -->|Yes| H["Queue AGGRESSIVE job"]
+    G -->|No| I["Set pending aggressive flag"]
+```
+
+---
+
+## 11. AgLens File-Level Implementation Plan
+
+## 11.1 New Files
+
+- `src/memory/types.ts`
+  - Memory interfaces, enums, job/result types.
+- `src/memory/relevance.ts`
+  - Tokenization + recency/overlap scoring (TS fallback).
+- `src/memory/contextAssembler.ts`
+  - Deterministic payload builder and token-aware trimming (TS fallback).
+- `src/memory/budget.ts`
+  - Trigger and mode decisions.
+- `src/memory/memoryProxy.ts`
+  - Main public API (`getContext`, `addTurn`, `maybeCompressAsync`).
+- `src/memory/workerClient.ts`
+  - Worker lifecycle, queueing, revision checks.
+- `src/memory/compression.worker.ts`
+  - Background compression execution.
+- `src/memory/runtimeAdapter.ts`
+  - Runtime router (Python engine vs TypeScript fallback).
+- `src/memory/pyBridge.ts`
+  - Typed JS bridge message contracts.
+- `src/memory/pyodideRuntime.ts`
+  - Browser bootstrap, preload, health checks.
+- `src/memory/providers/ollama.ts`
+  - Optional local Ollama adapter.
+- `src/memory/providers/anthropic.ts`
+  - Optional Anthropic-based compressor adapter.
+- `src/memory/jsonRepair.ts`
+  - Resilient parse/repair for near-valid JSON.
+
+## 11.2 New Python Module Files
+
+- `python/agmemory_core/pyproject.toml`
+  - Package metadata for embeddable distribution.
+- `python/agmemory_core/agmemory_core/types.py`
+  - Python types mirroring TS contracts.
+- `python/agmemory_core/agmemory_core/relevance.py`
+  - Relevance scoring implementation.
+- `python/agmemory_core/agmemory_core/context_assembler.py`
+  - Deterministic context assembly.
+- `python/agmemory_core/agmemory_core/budget.py`
+  - Trigger mode policy.
+- `python/agmemory_core/agmemory_core/compressor.py`
+  - Compression flow and provider abstraction.
+- `python/agmemory_core/agmemory_core/adapters/js_bridge.py`
+  - JS host bridge contract.
+- `python/agmemory_core/tests/test_parity_vectors.py`
+  - Golden vectors to guarantee TS/Python output equivalence.
+
+## 11.3 Existing Files to Modify
+
+- `src/types/design.ts`
+  - Add `memory_state?: MemoryState` to `DesignSpace`.
+- `src/lib/design.ts`
+  - Seed default `memory_state` in `createNewSpace()` and sample data.
+- `src/store/useAppStore.ts`
+  - Add actions:
+    - `patchMemoryState(spaceId, patch)`
+    - `replaceMemoryState(spaceId, state)`
+  - Migration to `archlens-store-v6`.
+- `src/hooks/useConversation.ts`
+  - Integrate `MemoryProxy` for context assembly and async trigger.
+- `src/services/anthropic.ts`
+  - Support memory envelope append in system prompt.
+- `src/lib/tokens.ts`
+  - Add utility to estimate assembled payload tokens.
+- `src/components/layout/Header.tsx`
+  - Optional memory health indicator (compressed ratio / worker state).
+- `package.json` / build config
+  - Include pyodide asset copy/preload hooks where required by framework.
+
+---
+
+## 12. End-to-End Sequence with Current AgLens Features
+
+This sequence preserves extraction/canvas updates.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as ConversationPanel
+    participant H as useConversation
+    participant M as MemoryProxy
+    participant R as RuntimeAdapter
+    participant PY as agmemory_core
+    participant A as AnthropicService
+    participant Z as useAppStore
+    participant C as applyExtract
+    participant W as CompressionWorker
+
+    P->>H: handleSend(draft)
+    H->>Z: addMessage(user), addMessage(assistant-placeholder)
+    H->>M: getContext(space, draft)
+    M->>R: assembleContext(...)
+    R->>PY: assemble (or TS fallback)
+    PY-->>R: payload
+    M-->>H: assembled payload
+    H->>A: streamConversation(payload)
+    A-->>H: stream text deltas
+    H->>Z: updateMessageContent(...)
+    A-->>H: final text + extract + usage
+    H->>C: applyExtract(spaceId, assistantMessageId, extract)
+    H->>Z: recordUsage(...)
+    H->>M: addTurn(user/assistant)
+    H->>M: maybeCompressAsync()
+    M->>W: enqueue compression job
+    W->>R: runCompression(...)
+    R->>PY: compress (or TS fallback)
+    W-->>Z: memory_state patch (revision-validated)
+```
+
+---
+
+## 13. Deployment Topologies
+
+## 13.1 Recommended for Local Development (v1)
+
+- Anthropic: existing direct/proxy flow.
+- Compression runtime: Pyodide in Web Worker with TypeScript fallback.
+- Provider preference: Ollama local endpoint (`localhost:11434`) when available.
+- Fallback: if Ollama unavailable, skip compression (or use Anthropic compressor model if enabled).
+
+## 13.2 Diagram
+
+```mermaid
+flowchart LR
+    subgraph Browser["AgLens Browser App"]
+      UI["React UI"]
+      WS["Zustand + localStorage"]
+      MW["Memory Worker + Pyodide"]
+      RA["RuntimeAdapter"]
+      PY["agmemory_core (WASM/Python)"]
+    end
+    subgraph Native["Non-Browser Hosts"]
+      CP["CPython sidecar"]
+    end
+    subgraph Local["Local Machine"]
+      OL["Ollama daemon:11434"]
+    end
+    subgraph Cloud["Cloud"]
+      AP["/api/anthropic (Vercel Edge)"]
+      AN["Anthropic API"]
+    end
+
+    UI --> WS
+    UI --> RA
+    RA --> MW
+    MW --> PY
+    RA --> CP
+    UI --> AP
+    AP --> AN
+    MW --> OL
+    MW --> WS
+    CP --> OL
+```
+
+## 13.3 Platform Coverage Contract
+
+- Required: identical memory feature behavior across browser, desktop JS hosts, and Python-native hosts.
+- Targeted next: mobile hosts through JS/native bridge adapters.
+- For runtimes without viable Python embedding, TypeScript fallback is mandatory and must keep the same external API/behavior.
+
+---
+
+## 14. Phased Implementation Plan (Detailed)
+
+## Phase 0: Contracts and Readiness
+
+- Define `MemoryState` schema and defaults.
+- Define cross-language contract files for TS <-> Python (`memory_contract.schema.json` + typed wrappers).
+- Decide provider priority: `ollama -> anthropic(optional) -> skip`.
+- Add feature flags in env/config:
+  - `VITE_MEMORY_COMPRESSION_ENABLED`
+  - `VITE_MEMORY_COMPRESS_PROVIDER`
+  - `VITE_MEMORY_COMPRESS_MODEL`
+  - `VITE_MEMORY_RUNTIME_TARGET` (`python|ts|auto`)
+- Deliverable: `src/memory/types.ts`, contract schema, runtime selection ADR note.
+
+Exit criteria:
+
+- All APIs and defaults are type-checked and reviewed.
+
+## Phase 1: State and Migration
+
+- Add `memory_state` to `DesignSpace`.
+- Update `createNewSpace()` to include initialized memory state.
+- Migrate persisted store (`v5 -> v6`) with safe fallback when field missing.
+- Add store actions for memory updates and in-flight markers.
+
+Exit criteria:
+
+- Existing user data loads with no crashes.
+- New spaces contain valid memory state.
+
+## Phase 2: Python Core + Parity Baseline
+
+- Implement `agmemory_core` primitives:
+  - `relevance.py`
+  - `context_assembler.py`
+  - `budget.py`
+- Implement matching TS fallback modules (`relevance.ts`, `contextAssembler.ts`).
+- Add parity fixtures shared across TS and Python.
+- Add tests for:
+  - stable ordering
+  - threshold behavior
+  - recent window invariants
+  - token cap handling
+
+Exit criteria:
+
+- TS and Python engines produce equivalent output on golden vectors.
+- `getContext` contract never removes recent 6 turns.
+
+## Phase 3: Runtime Adapter + Memory Proxy Integration
+
+- Implement `MemoryProxy` facade.
+- Implement `runtimeAdapter.ts` to select Python engine or TS fallback.
+- Implement `pyBridge.ts` contracts.
+- Wire into `useConversation.send()` and `regenerate()`.
+- Ensure `retryLastFailed()` uses identical assembled context snapshot semantics.
+
+Exit criteria:
+
+- Chat behavior unchanged functionally with compression disabled.
+- Runtime can switch without UI code changes.
+
+## Phase 4: Worker and Compression Providers
+
+- Build `compression.worker.ts`.
+- Build `pyodideRuntime.ts` bootstrap in worker for browser path.
+- Add CPython sidecar bridge mode for non-browser JS hosts (Node/Electron).
+- Add single-pass prompt builder and parser.
+- Implement JSON repair fallback and schema clamp.
+- Implement provider adapters:
+  - Ollama (`/api/generate` or `/api/chat`)
+  - Anthropic fallback (optional)
+
+Exit criteria:
+
+- Worker can process fixture transcript and return valid memory patch.
+- Browser Pyodide mode and native CPython mode both pass the same fixture tests.
+
+## Phase 5: Budget Policy + Queueing
+
+- Implement trigger policy (`budget.ts`).
+- Add orchestrator queue with coalescing and one in-flight job.
+- Add revision-based atomic merge semantics.
+
+Exit criteria:
+
+- No UI blocking during compression.
+- No stale/partial merge corruption under rapid sends.
+
+## Phase 6: UX and Diagnostics
+
+- Show memory status in Settings or header:
+  - on/off
+  - last compress time
+  - last mode
+  - failure count
+- Add debug action (dev only): inspect assembled context and token ratio.
+
+Exit criteria:
+
+- Developer can troubleshoot memory behavior without source-level debugging.
+
+## Phase 7: Test and Hardening
+
+- Unit tests:
+  - scoring math
+  - assembler determinism
+  - budget transitions
+  - migration
+- Integration tests:
+  - send -> stream -> extract -> compress pipeline
+  - compression failure fallback
+  - revision mismatch handling
+- Performance tests:
+  - `getContext` latency p95
+  - worker completion duration stats
+- Platform matrix tests:
+  - Browser (`Pyodide`)
+  - Desktop JS host (`CPython sidecar`)
+  - Python-native host (`import agmemory_core`)
+
+Exit criteria:
+
+- CI stable; no regressions in existing tests.
+- Cross-runtime parity suite passes.
+
+## Phase 8: Controlled Rollout
+
+- Ship behind feature flag default off.
+- Enable for internal sessions.
+- Observe:
+  - context overrun reduction
+  - compression failure rate
+  - user-visible latency impact
+- Gradually enable by default.
+
+Exit criteria:
+
+- Zero critical regressions and measurable token savings.
+
+## Phase 9: Embedding and Framework Packaging
+
+- Package Python module for embedding (`python/agmemory_core` wheel/sdist).
+- Publish host adapters:
+  - Browser framework adapter (React/Vue/Svelte via JS bridge).
+  - Node/Electron adapter (sidecar manager).
+  - Python-native adapter (direct import).
+- Provide minimal integration examples per adapter.
+
+Exit criteria:
+
+- Same memory feature set works through each adapter with no functional regressions.
+
+---
+
+## 15. Error Handling and Fallback Behavior
+
+## 15.1 Failure Matrix
+
+| Failure | Detection | User impact | System behavior |
+|---|---|---|---|
+| Ollama unavailable | network error/timeout | none | skip compression; increment failure counter |
+| Invalid compressor JSON | parse/schema fail | none | attempt repair; else skip patch |
+| Worker crash | `onerror`/termination | none | restart worker lazily |
+| Python runtime boot failure | init timeout/exception | none | switch runtime adapter to TS fallback |
+| Bridge protocol mismatch | schema/version check fail | none | reject patch and disable Python path for session |
+| Revision mismatch | compare before merge | none | discard stale result |
+| Token estimate bug | payload check | low | fallback to last-10 conversation |
+
+## 15.2 Golden Rule
+
+If compression path fails, send path still succeeds with baseline behavior.
+
+## 15.3 Crash Recovery Matrix
+
+1. Crash before `add_turn` commit: no persisted turn; no recovery action.
+2. Crash after `add_turn` commit, before compression trigger: startup enqueues dirty branch.
+3. Crash during `prepare_run` before commit: no run persisted; normal reconciliation.
+4. Crash after `prepare_run` commit, before worker start: stale in-flight lease expires; rerun.
+5. Crash during external compressor call: lease expiry marks run failed; rerun.
+6. Crash after model output, before merge commit: rerun from latest snapshot.
+7. Crash during merge transaction: rollback preserves prior consistent state.
+8. Crash after merge commit, before runtime cleanup: startup rebuilds scheduler from persisted state.
+9. Crash during temporal supersession: slot/evidence/changelog must commit atomically.
+10. Crash during branch fork transaction: child snapshot fully committed or absent.
+11. Parent in-flight run completing after fork: blocked from child by `branch_id + run_id` guards.
+12. Crash during cache write: cache miss on restart; recompute safely.
+13. Duplicate completion attempt after restart: idempotency via run guard.
+14. Disk full / DB lock during writes: fail transaction, preserve previous state, retry with backoff.
+15. DB corruption: restore checkpoint and rebuild derived memory from raw turns.
+
+## 15.4 Startup Reconciler
+
+On startup, system must:
+
+1. Load branch metadata (`conversation_revision`, `compressed_through_revision`, `dirty`, `in_flight`, lease).
+2. Expire stale/orphaned in-flight runs and mark pending rerun.
+3. Recompute dirty boundary deterministically from revisions.
+4. Enqueue one compression run per dirty/pending branch.
+5. Rebuild non-authoritative caches lazily.
+
+Startup invariants:
+
+1. `compressed_through_revision <= conversation_revision`.
+2. At most one active lease per branch.
+3. At most one active slot value per `slot_key`.
+4. Superseded/retracted slot values excluded from prompt context.
+
+---
+
+## 16. Security and Privacy
+
+- Keep compressed memory local in browser storage (same trust boundary as current AgLens state).
+- Do not send facts/summaries to any new server unless user enabled provider requiring it.
+- If Anthropic is used as compressor fallback, reuse existing BYOK key handling.
+- Avoid logging raw conversation text in production telemetry.
+- Validate and sanitize all bridge payloads between JS and Python.
+- Do not execute arbitrary user-provided Python; only packaged module entry points are callable.
+
+---
+
+## 17. Observability and Metrics
+
+Add lightweight counters in local diagnostics:
+
+- `memory_context_build_ms`
+- `memory_token_ratio_before_send`
+- `memory_jobs_queued_total`
+- `memory_jobs_succeeded_total`
+- `memory_jobs_failed_total`
+- `memory_last_job_duration_ms`
+- `memory_facts_count`
+- `memory_summaries_count`
+- `memory_runtime_selected` (`python` or `ts`)
+- `memory_python_boot_ms`
+- `memory_bridge_roundtrip_ms`
+- `memory_runtime_fallback_total`
+
+Optional dev panel can expose this in JSON.
+
+## 17.1 Signal Collection Module (Compaction Drift)
+
+Add a branch-scoped signal collector to detect long-run memory-quality drift.
+
+Module surfaces:
+
+- `agmemory_core/signals.py` (Python hosts)
+- `src/memory/signals/signalCollector.ts` (AgLens TS runtime + fallback parity)
+
+Required run input fields:
+
+- `branch_id`, `run_id`
+- `upserts`, `supersedes`, `retracts`
+- `active_slots`, `slot_flips`
+- `raw_tokens`, `compressed_tokens`
+- `memory_items_injected`, `memory_items_useful`
+- optional `shadow_rebase_diff`
+
+Derived signals:
+
+1. `correction_rate = (supersedes + retracts) / max(upserts, 1)`
+2. `slot_flip_rate = slot_flips / max(active_slots, 1)`
+3. `compression_efficiency = compressed_tokens / max(raw_tokens, 1)` (higher is worse)
+4. `context_utility_rate = memory_items_useful / max(memory_items_injected, 1)`
+5. `shadow_rebase_diff` (dry-run rebuild diff against live slots)
+
+Trigger policy:
+
+1. Keep bounded per-branch signal window.
+2. Keep per-signal consecutive breach counters.
+3. Trigger full rebase compression only after `N` consecutive breaches (default `N=3`).
+4. Full rebase scope is fixed to branch start -> current head revision.
+5. Full rebase rebuilds derived memory from raw turns and atomically swaps state.
+6. Fail open: if collector fails, compression/send path continues.
+7. Rebase decision must never leak across branches.
+
+---
+
+## 18. Acceptance Criteria (Project Definition of Done)
+
+- Send path latency overhead from memory system is `<10ms` p95.
+- Background compression does not block UI interactions.
+- Recent 6 turns always preserved verbatim.
+- Memory state survives reload and restart.
+- Existing extraction and canvas update behavior remains unchanged.
+- Feature can be fully disabled by config without code-path breakage.
+- Embeddable Python module is usable from browser JS and at least one non-browser host, with identical behavior to TS fallback.
+- Runtime adapter can target any platform that supports either JS bridge calls or Python import.
+- Crash recovery is automatic: stale in-flight runs are reconciled on startup and dirty branches continue compression without manual repair.
+- Signal collection is deterministic per branch and triggers full rebase (start -> present) only after configured consecutive drift breaches.
+
+---
+
+## 19. Suggested Initial Task Breakdown
+
+1. Add `MemoryState` types and migration (`v6`).
+2. Build `agmemory_core` relevance/assembler/budget + parity vectors.
+3. Add `runtimeAdapter` + `pyBridge` and integrate `MemoryProxy` in `useConversation`.
+4. Add worker runtime modes (Pyodide + TS fallback) and provider adapters.
+5. Add budget policy and queue with revision-safe merges.
+6. Add signal collection module + drift thresholds + full rebase-from-start wiring.
+7. Add diagnostics, platform matrix tests, and staged rollout.
+8. Package framework adapters for browser and non-browser hosts.
+
+---
+
+## 20. Appendix: Pseudocode API Surface
+
+```ts
+type RuntimeTarget = "python" | "ts" | "auto";
+
+interface MemoryProxy {
+  getContext(input: {
+    space: DesignSpace;
+    currentQuery: string;
+    model: string;
+  }): {
+    systemAppendix: string;
+    messages: Array<{ role: "user" | "assistant"; content: string }>;
+    diagnostics: {
+      tokenEstimate: number;
+      tokenRatio: number;
+      selectedTurnIds: string[];
+    };
+  };
+
+  addTurn(input: {
+    spaceId: string;
+    turn: { id: string; role: "user" | "assistant"; content: string; timestamp: string };
+  }): void;
+
+  maybeCompressAsync(input: {
+    spaceId: string;
+    modelContextWindow: number;
+    currentQuery: string;
+    runtimeTarget?: RuntimeTarget;
+  }): void;
+}
+
+interface MemoryRuntimeAdapter {
+  assembleContext(input: {
+    space: DesignSpace;
+    currentQuery: string;
+    runtimeTarget?: RuntimeTarget;
+  }): {
+    systemAppendix: string;
+    messages: Array<{ role: "user" | "assistant"; content: string }>;
+    diagnostics: {
+      tokenEstimate: number;
+      tokenRatio: number;
+      selectedTurnIds: string[];
+      runtime: "python" | "ts";
+    };
+  };
+
+  compressAsync(input: {
+    space: DesignSpace;
+    currentQuery: string;
+    mode: "light" | "aggressive";
+    runtimeTarget?: RuntimeTarget;
+  }): Promise<{
+    facts: string[];
+    summary: string;
+    relevance: Record<string, number>;
+  }>;
+}
+```

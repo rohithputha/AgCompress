@@ -1,0 +1,32 @@
+{
+  "runs": 12,
+  "successful_runs": 12,
+  "errors": [],
+  "latency_ms": {
+    "p50": 3166.464874986559,
+    "p95": 9935.652347595897,
+    "mean": 5057.392326406746
+  },
+  "model_latency_ms": {
+    "p50": 3160.803041944746,
+    "p95": 9920.295744779287,
+    "mean": 5047.084882166625
+  },
+  "json_validity_rate": 1.0,
+  "stale_truth_rate": 0.0,
+  "correction_cases": 10,
+  "stale_truth_failures": 0,
+  "release_gates": {
+    "thresholds": {
+      "max_p95_latency_ms": 12000.0,
+      "min_json_validity_rate": 0.9,
+      "max_stale_truth_rate": 0.2
+    },
+    "results": {
+      "p95_latency": true,
+      "json_validity": true,
+      "stale_truth": true
+    },
+    "passed": true
+  }
+}
